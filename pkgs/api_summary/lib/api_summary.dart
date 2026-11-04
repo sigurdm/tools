@@ -6,6 +6,14 @@ import 'dart:io';
 
 import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
 import 'package:analyzer/file_system/physical_file_system.dart';
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/analysis_context_collection.dart';
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/byte_store.dart';
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/file_content_cache.dart';
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/unlinked_unit_store.dart';
 import 'package:cli_util/cli_util.dart' show sdkPath;
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
@@ -13,7 +21,9 @@ import 'package:yaml/yaml.dart';
 import 'src/api_builder.dart';
 import 'src/api_declaration.dart';
 import 'src/api_summary_customizer.dart';
+export 'model.dart' show apiSummaryToolVersion, apiSummaryVersion;
 export 'src/api_declaration.dart';
+export 'src/api_diff.dart';
 export 'src/api_facet.dart';
 export 'src/api_summary_customizer.dart'
     show ApiSummaryContext, ApiSummaryCustomizer;
@@ -25,6 +35,71 @@ export 'src/verify.dart'
         ApiSummaryFormat,
         ApiSummaryVerificationException,
         expectApiSummaryClean;
+
+/// Creates canonical [ApiSummary] models for multiple [packagePaths] sharing a
+/// single analyzer context collection and shared caches.
+///
+/// If a package directory does not have a `lib/` directory, an [ApiSummary]
+/// with empty [ApiSummary.libraries] is returned for that package.
+Future<List<ApiSummary>> apiSummaries(
+  List<String> packagePaths, {
+  String? sdkPathOverride,
+  ApiSummaryCustomizer? customizer,
+}) async {
+  final provider = PhysicalResourceProvider.INSTANCE;
+  final resolvedCustomizer = customizer ?? const ApiSummaryCustomizer();
+  final entries = <({_PubspecDetails pubspec, String libPath, bool hasLib})>[];
+  final includedPaths = <String>[];
+
+  for (final packagePath in packagePaths) {
+    final canonicalPkgPath = p.canonicalize(packagePath);
+    final pubspec = _extractPubspecDetails(canonicalPkgPath);
+    final libPath = provider.pathContext.join(canonicalPkgPath, 'lib');
+    final hasLib = provider.getFolder(libPath).exists;
+    if (hasLib) {
+      includedPaths.add(libPath);
+    }
+    entries.add((pubspec: pubspec, libPath: libPath, hasLib: hasLib));
+  }
+
+  AnalysisContextCollectionImpl? collection;
+  if (includedPaths.isNotEmpty) {
+    collection = AnalysisContextCollectionImpl(
+      resourceProvider: provider,
+      includedPaths: includedPaths,
+      sdkPath: sdkPathOverride ?? _defaultSdkPath,
+      byteStore: MemoryByteStore(),
+      fileContentCache: FileContentCache(provider),
+      unlinkedUnitStore: UnlinkedUnitStoreImpl(),
+    );
+  }
+
+  final results = <ApiSummary>[];
+  for (final entry in entries) {
+    if (!entry.hasLib) {
+      results.add(
+        ApiSummary(
+          name: entry.pubspec.name,
+          environment: entry.pubspec.environment,
+          executables: entry.pubspec.executables,
+          libraries: const [],
+        ),
+      );
+      continue;
+    }
+    final context = collection!.contextFor(entry.libPath);
+    results.add(
+      await buildApiPackage(
+        entry.pubspec.name,
+        context,
+        resolvedCustomizer,
+        environment: entry.pubspec.environment,
+        executables: entry.pubspec.executables,
+      ),
+    );
+  }
+  return results;
+}
 
 /// Creates a canonical [ApiSummary] model of the public API of a package.
 ///
@@ -41,18 +116,17 @@ Future<ApiSummary> apiSummary(
   String? packageName,
   ApiSummaryCustomizer? customizer,
 }) async {
-  final resolvedPackagePath = p.normalize(p.absolute(packagePath));
-  final pubspec = _extractPubspecDetails(resolvedPackagePath);
+  final pubspec = _extractPubspecDetails(packagePath);
   final resolvedPackageName = packageName ?? pubspec.name;
   final provider = PhysicalResourceProvider.INSTANCE;
-  final libPath = provider.pathContext.join(resolvedPackagePath, 'lib');
+  final libPath = provider.pathContext.join(packagePath, 'lib');
   if (!provider.getFolder(libPath).exists) {
     throw ArgumentError('No "lib" directory found for "$packagePath".');
   }
   final collection = AnalysisContextCollection(
     resourceProvider: provider,
     includedPaths: [libPath],
-    sdkPath: sdkPath,
+    sdkPath: _defaultSdkPath,
   );
   final context = collection.contextFor(libPath);
   return buildApiPackage(
@@ -62,6 +136,17 @@ Future<ApiSummary> apiSummary(
     environment: pubspec.environment,
     executables: pubspec.executables,
   );
+}
+
+String? get _defaultSdkPath {
+  final binDir = p.dirname(Platform.resolvedExecutable);
+  final dartExe = File(
+    p.join(binDir, Platform.isWindows ? 'dart.exe' : 'dart'),
+  );
+  if (dartExe.existsSync()) {
+    return p.dirname(binDir);
+  }
+  return sdkPath;
 }
 
 typedef _PubspecDetails = ({

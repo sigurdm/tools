@@ -19,7 +19,6 @@ import 'api_type.dart';
 import 'extensions.dart';
 import 'js_facet.dart';
 import 'meta_facet.dart';
-import 'uri_sorting.dart';
 
 /// Traverses the public libraries of [packageName] within [context] to build
 /// a canonical [ApiSummary] representation.
@@ -63,9 +62,10 @@ final class _ApiBuilder {
   _ApiBuilder(
     this._pkgName,
     this._customizer, {
-    this._environment = const {},
-    this._executables = const {},
-  });
+    Map<String, String> environment = const {},
+    Map<String, String?> executables = const {},
+  }) : _environment = environment,
+       _executables = executables;
 
   Future<ApiSummary> build(AnalysisContext context) async {
     final publicApiLibraries = <LibraryElement>[];
@@ -178,9 +178,7 @@ final class _ApiBuilder {
       }
     }
 
-    final libraries = _libraryBuilders.values
-        .map((e) => e.build())
-        .sortedByUri(_pkgName);
+    final libraries = _libraryBuilders.values.map((e) => e.build()).toList();
 
     return ApiSummary(
       name: _pkgName,

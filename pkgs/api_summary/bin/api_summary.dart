@@ -4,18 +4,24 @@
 
 // ignore_for_file: avoid_catching_errors
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:api_summary/api_summary.dart';
 import 'package:args/args.dart';
 import 'package:path/path.dart' as p;
 
+const _toolVersion = apiSummaryToolVersion;
+
 Future<void> main(List<String> arguments) async {
   try {
-    final results = _parser.parse(arguments);
+    final normalizedArgs = (arguments.isNotEmpty && arguments.first == 'diff')
+        ? arguments.sublist(1)
+        : arguments;
+    final results = _parser.parse(normalizedArgs);
 
     if (results.flag('help')) {
-      print('Usage: api_summary [options]');
+      print('Usage: api_summary [diff] [options]');
       print(_parser.usage);
       return;
     }
@@ -33,7 +39,7 @@ Future<void> main(List<String> arguments) async {
 
 void _usageError(String message) {
   stderr.writeln('Error: $message');
-  stderr.writeln('\nUsage: api_summary [options]');
+  stderr.writeln('\nUsage: api_summary [diff] [options]');
   stderr.writeln(_parser.usage);
   exitCode = 64;
 }
@@ -44,6 +50,72 @@ Future<void> _run(ArgResults results) async {
       'Unexpected positional arguments: "${results.rest.join(' ')}". '
       'Use --package-path (-p) to specify a package directory.',
     );
+  }
+
+  final oldPath = results.option('old');
+  final newPath = results.option('new');
+  if (oldPath != null || newPath != null) {
+    if (oldPath == null || newPath == null) {
+      throw const FormatException(
+        'Both --old and --new must be provided when computing an API diff.',
+      );
+    }
+    final resolvedOld = p.normalize(p.absolute(oldPath));
+    final resolvedNew = p.normalize(p.absolute(newPath));
+    final oldIsJson =
+        resolvedOld.endsWith('.json') && File(resolvedOld).existsSync();
+    final newIsJson =
+        resolvedNew.endsWith('.json') && File(resolvedNew).existsSync();
+
+    final pathsToAnalyze = <String>[
+      if (!oldIsJson) resolvedOld,
+      if (!newIsJson) resolvedNew,
+    ];
+    final analyzed = pathsToAnalyze.isEmpty
+        ? const <ApiSummary>[]
+        : await apiSummaries(
+            pathsToAnalyze,
+            sdkPathOverride: results.option('sdk-path'),
+          );
+
+    var analyzedIndex = 0;
+    final oldSummary = oldIsJson
+        ? ApiSummary.fromJson(
+            json.decode(File(resolvedOld).readAsStringSync())
+                as Map<String, dynamic>,
+          )
+        : analyzed[analyzedIndex++];
+    final newSummary = newIsJson
+        ? ApiSummary.fromJson(
+            json.decode(File(resolvedNew).readAsStringSync())
+                as Map<String, dynamic>,
+          )
+        : analyzed[analyzedIndex++];
+
+    if (results.option('new-summary-output') case final newSummaryOut?) {
+      _writeOutputFile(
+        p.normalize(p.absolute(newSummaryOut)),
+        ApiSummaryFormat.json.format(newSummary),
+      );
+    }
+
+    final diff = diffApiSummaries(oldSummary, newSummary);
+    final jsonReport = const JsonEncoder.withIndent('  ').convert({
+      'toolVersion': _toolVersion,
+      'requiredVersionBump': diff.requiredVersionBump.name,
+      'breakingChanges': [for (final c in diff.breakingChanges) c.toJson()],
+      'nonBreakingChanges': [
+        for (final c in diff.nonBreakingChanges) c.toJson(),
+      ],
+      if (diff.textDiff.isNotEmpty) 'textDiff': diff.textDiff,
+    });
+    final outputPath = results.option('output');
+    if (outputPath != null) {
+      _writeOutputFile(p.normalize(p.absolute(outputPath)), '$jsonReport\n');
+    } else {
+      stdout.writeln(jsonReport);
+    }
+    return;
   }
 
   final packagePath = results.option('package-path') ?? Directory.current.path;
@@ -96,6 +168,25 @@ final _parser = ArgParser()
         'The path to the package to summarize. Defaults to the current '
         'directory.',
   )
+  ..addOption(
+    'old',
+    help:
+        'Path to the baseline (older) package directory or api.json file for '
+        'API diffing.',
+  )
+  ..addOption(
+    'new',
+    help:
+        'Path to the current (newer) package directory or api.json file for '
+        'API diffing.',
+  )
+  ..addOption(
+    'new-summary-output',
+    help:
+        'Optional path to write the canonical api.json summary of --new '
+        'during a diff run.',
+  )
+  ..addOption('sdk-path', help: 'Optional explicit path to the Dart SDK.')
   ..addOption(
     'format',
     abbr: 'f',
